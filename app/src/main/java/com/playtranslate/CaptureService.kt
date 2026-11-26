@@ -2948,20 +2948,21 @@ class CaptureService : Service() {
         frameIncludesOwnOverlays: Boolean,
         translate: Boolean = true,
         noTextMemo: NoTextMemo? = null,
+        deviceOnly: Boolean = false,
     ): OverlayToolkit.OcrPipelineRead {
         val prefs = Prefs(this)
         val seedWriter: ((Bitmap, OcrManager.OcrResult?) -> Unit)? =
-            if (BuildConfig.DEBUG && prefs.debugSaveOcrSeed) {
+            if (!deviceOnly && BuildConfig.DEBUG && prefs.debugSaveOcrSeed) {
                 { bitmap, result -> OcrSeedWriter.writeSeed(this, bitmap, result) }
             } else null
         val srcId = prefs.sourceLangId
-        val reader = FrameReaders.readerFor(srcId, deviceOnly = false)
+        val reader = FrameReaders.readerFor(srcId, deviceOnly = deviceOnly)
         val frameId = frameIdFor(displayId)
         val statusBarHeight = statusBarHeightForFrame(displayId, frameIncludesSystemUi)
         // Session captured at entry: a pass that outlives a stop (native
         // inference cancels lazily) finalizes into ITS session — disposed
         // and inert — never the next one's ([LiveSessionFeedback]).
-        val feedback = if (isLive) liveFeedback else null
+        val feedback = if (isLive && !deviceOnly) liveFeedback else null
         var passToken: LiveSessionFeedback.OcrPassToken? = null
         val request = (
             if (translate) {

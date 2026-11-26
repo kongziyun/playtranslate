@@ -328,26 +328,41 @@ Java_com_playtranslate_mnn_internal_MnnChatImpl_nativeResetForNextPrompt(
 // ----------------------------------------------------------------------------
 // User-prompt generation
 //
-// Unlike llama.cpp's per-token `generateNextToken` JNI surface, MNN's public
-// `Llm::response` API is blocking — it runs prefill + the entire generation
-// loop synchronously and writes the decoded text to the supplied
-// `std::ostream`. We mirror that here as a single blocking JNI call that
-// returns the full assistant text; the Kotlin facade emits it as one Flow
-// item so callers see the same `Flow<String>` shape as the llama path. For
-// translation the difference is invisible (the translator concatenates
-// everything into one StringBuilder anyway), and we avoid having to
-// reimplement sampling + tokenization on the Kotlin side.
-// ----------------------------------------------------------------------------
-
+// Keep prefill and decode on the model dispatcher. Check cancellation
+// between decode steps without touching model state from another thread.
 static jstring blocking_response(
-        JNIEnv *env, const std::string &prompt, jint n_predict) {
+        JNIEnv *env, const std::string &prompt, jint n_predict, jobject cancelled) {
     if (!g_llm) {
         LOGe("blocking_response: no llm loaded");
         return env->NewStringUTF("");
     }
 
+    jclass supplier = env->GetObjectClass(cancelled);
+    if (!supplier) return nullptr;
+    jmethodID is_cancelled = env->GetMethodID(supplier, "getAsBoolean", "()Z");
+    env->DeleteLocalRef(supplier);
+    if (!is_cancelled) return nullptr;
+    auto should_stop = [&]() {
+        bool stop = env->CallBooleanMethod(cancelled, is_cancelled) == JNI_TRUE;
+        return stop || env->ExceptionCheck();
+    };
+    if (should_stop()) return env->ExceptionCheck() ? nullptr : env->NewStringUTF("");
+
     std::ostringstream sink;
-    g_llm->response(prompt, &sink, nullptr, n_predict);
+    if (n_predict < 0) {
+        // Preserve MNN's model-configured default for internal callers.
+        g_llm->response(prompt, &sink, nullptr, n_predict);
+    } else {
+        g_llm->response(prompt, &sink, nullptr, 0);
+        const auto *context = g_llm->getContext();
+        while (context->output_tokens.size() < static_cast<size_t>(n_predict) &&
+               !should_stop() && !g_llm->stoped()) {
+            const auto before = context->output_tokens.size();
+            g_llm->generate(1);
+            if (context->output_tokens.size() == before) break;
+        }
+    }
+    if (should_stop()) return env->ExceptionCheck() ? nullptr : env->NewStringUTF("");
 
     const LlmContext *ctx = g_llm->getContext();
     if (ctx) {
@@ -370,17 +385,17 @@ static jstring blocking_response(
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_playtranslate_mnn_internal_MnnChatImpl_processUserPromptBlocking(
-        JNIEnv *env, jobject /*unused*/, jstring juser_prompt, jint n_predict) {
+        JNIEnv *env, jobject /*unused*/, jstring juser_prompt, jint n_predict, jobject cancelled) {
     const char *user = env->GetStringUTFChars(juser_prompt, nullptr);
     std::string prompt_str(user);
     env->ReleaseStringUTFChars(juser_prompt, user);
-    return blocking_response(env, prompt_str, n_predict);
+    return blocking_response(env, prompt_str, n_predict, cancelled);
 }
 
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_playtranslate_mnn_internal_MnnChatImpl_nativeProcessRawSuffixBlocking(
-        JNIEnv *env, jobject /*unused*/, jstring jsuffix, jint n_predict) {
+        JNIEnv *env, jobject /*unused*/, jstring jsuffix, jint n_predict, jobject cancelled) {
     // Same code path as processUserPromptBlocking — with use_template:false the
     // distinction (templated user prompt vs. raw suffix) collapses on the
     // engine side. The Kotlin facade keeps the two methods separate to mirror
@@ -389,5 +404,5 @@ Java_com_playtranslate_mnn_internal_MnnChatImpl_nativeProcessRawSuffixBlocking(
     const char *suffix = env->GetStringUTFChars(jsuffix, nullptr);
     std::string suffix_str(suffix);
     env->ReleaseStringUTFChars(jsuffix, suffix);
-    return blocking_response(env, suffix_str, n_predict);
+    return blocking_response(env, suffix_str, n_predict, cancelled);
 }

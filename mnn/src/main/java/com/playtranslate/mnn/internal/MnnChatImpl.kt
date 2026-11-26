@@ -13,6 +13,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +27,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.function.BooleanSupplier
 
 /**
  * MNN-backed [InferenceEngine] implementation. Mirrors `:llama`'s
@@ -60,20 +64,8 @@ internal class MnnChatImpl private constructor(
             }
     }
 
-    // JNI surface — see mnn_chat.cpp. All methods serialize through
-    // [mnnDispatcher]. `@FastNative` is reserved here for genuinely-short
-    // calls (microseconds): init/systemInfo do trivial work, `eraseHistory`
-    // is a KV-metadata flip, and `shutdown` is a no-op on MNN. The
-    // load/prepare/prompt/generation path is *deliberately* plain JNI —
-    // unlike `:llama` (which is per-token via `generateNextToken`), MNN's
-    // public `Llm::response` runs prefill + the entire generation loop in
-    // one synchronous call (~500 ms–3 s on Thor). `@FastNative` parks the
-    // thread in the Native state for the whole call, which delays GC
-    // safepoints and defers coroutine-cancellation pickup until the native
-    // response returns — both visible under memory pressure exactly when
-    // this backend is most active. The plain-JNI transition cost (~100 ns)
-    // is irrelevant against a multi-hundred-ms call. See the Codex
-    // adversarial review (May 22 2026) for the framing.
+    // Model operations are serialized by mnnDispatcher. Native generation is
+    // synchronous, but checks the calling coroutine between decode steps.
     @FastNative private external fun init(nativeLibDir: String)
     private external fun load(modelDir: String): Int
     private external fun prepare(mmapDir: String): Int
@@ -81,8 +73,12 @@ internal class MnnChatImpl private constructor(
     private external fun processSystemPrompt(systemPrompt: String): Int
     @FastNative private external fun nativeResetForNextPrompt(): Int
     private external fun nativeProcessRawPrefix(prefix: String): Int
-    private external fun processUserPromptBlocking(userPrompt: String, predictLength: Int): String
-    private external fun nativeProcessRawSuffixBlocking(suffix: String, predictLength: Int): String
+    private external fun processUserPromptBlocking(
+        userPrompt: String, predictLength: Int, cancelled: BooleanSupplier,
+    ): String
+    private external fun nativeProcessRawSuffixBlocking(
+        suffix: String, predictLength: Int, cancelled: BooleanSupplier,
+    ): String
     private external fun unload()
     @FastNative private external fun shutdown()
 
@@ -284,11 +280,12 @@ internal class MnnChatImpl private constructor(
         }
         try {
             _state.value = InferenceEngine.State.ProcessingUserPrompt
-            val result = nativeProcessRawSuffixBlocking(suffix, predictLength)
+            val generation = currentCoroutineContext()
+            val result = nativeProcessRawSuffixBlocking(
+                suffix, predictLength, BooleanSupplier { !generation.isActive },
+            )
+            generation.ensureActive()
             _state.value = InferenceEngine.State.Generating
-            // MNN runs prefill + generation synchronously in the native call
-            // above; the entire result is emitted as one Flow item to keep
-            // the surface parallel to :llama's per-token Flow.
             if (result.isNotEmpty() && !_cancelGeneration) emit(result)
             _state.value = InferenceEngine.State.ModelReady
         } catch (e: CancellationException) {
@@ -308,7 +305,11 @@ internal class MnnChatImpl private constructor(
         }
         try {
             _state.value = InferenceEngine.State.ProcessingUserPrompt
-            val result = processUserPromptBlocking(message, predictLength)
+            val generation = currentCoroutineContext()
+            val result = processUserPromptBlocking(
+                message, predictLength, BooleanSupplier { !generation.isActive },
+            )
+            generation.ensureActive()
             _state.value = InferenceEngine.State.Generating
             if (result.isNotEmpty() && !_cancelGeneration) emit(result)
             _state.value = InferenceEngine.State.ModelReady

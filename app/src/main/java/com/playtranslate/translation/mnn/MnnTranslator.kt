@@ -148,9 +148,8 @@ class MnnTranslator private constructor(private val context: Context) {
      * the model's envelope) with the MNN model at [modelPath]: the Ask
      * section's on-device path
      * ([com.playtranslate.translation.PromptCompleter]). Same engine, same
-     * mutex as [translate], so a translation asked for while an answer
-     * generates waits for it, and the native call cannot be interrupted:
-     * a cancelled caller gets its cancellation when the generation ends.
+     * mutex as [translate], so a translation waits for an answer that is
+     * still generating. Cancellation is checked between native decode steps.
      * The system block differs from a translation's, so alternating the
      * two re-reads it each time ([prefillSystemIfChanged] keys on the text).
      *

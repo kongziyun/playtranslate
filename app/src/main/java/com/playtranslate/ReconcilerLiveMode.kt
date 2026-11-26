@@ -6,6 +6,7 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
 import com.playtranslate.capture.CaptureBackendResolver
+import com.playtranslate.capture.CapturedFrame
 import com.playtranslate.capture.LiveCaptureSource
 import com.playtranslate.capture.StreamKind
 import com.playtranslate.language.SourceLanguageProfiles
@@ -14,11 +15,14 @@ import com.playtranslate.ocr.ReaderTranslations
 import com.playtranslate.overlay.WindowChurnGate
 import com.playtranslate.ui.GrowthLimits
 import com.playtranslate.ui.TextBox
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -641,27 +645,44 @@ class ReconcilerLiveMode(
             val recordSrc = recordPrefs.sourceLangId
             val recordTgt = recordPrefs.targetLang
 
-            // The presenter turns regions into anchors — serially, in-cycle,
-            // so at most one OCR and one present pass (MT / tokenizer) are
-            // ever in flight (the loop's backpressure). Provisional renders
-            // (skeletons, cache fills, the reader's translations as they
-            // arrive) may land first via onPartial.
-            val finalAnchors = presenter.present(
-                toTranslate, frame, cropLeft, cropTop,
-                onPartial = { partial ->
-                    cachedBoxes = kept + partial
-                    showBoxes(kept + partial, groups)
-                },
-                // The reader's translations, for the regions it would
-                // translate anyway, and only where a region's text is its
-                // whole group's (a typewriter prefix is not what the server
-                // translated). The presenter paints what arrived with the OCR
-                // and the cache fills before it waits, so live mode's first
-                // paint never waits on a server, and it waits only when such
-                // a region has no cache entry. The rest go through the cache
-                // and the waterfall.
-                reader = readerForRegions(toTranslate, groups, pipeline?.translations),
-            )
+            // Inspect newer frame deliveries only while translation is pending.
+            // This keeps the normal OCR/translation cycle and cache lookup intact.
+            val finalAnchors = coroutineScope {
+                val watcher = if (presenter.flavor == OverlayFlavor.TRANSLATION &&
+                    !frame.includesSystemUi && !frame.includesOwnOverlays &&
+                    mgr.deliverySignal != null
+                ) {
+                    launch {
+                        try {
+                            watchForReplacement(mgr, frame, toTranslate.map { it.text })
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            Log.w(TAG, "Unable to check for a newer live screen", failure)
+                        }
+                    }
+                } else null
+                try {
+                    presenter.present(
+                        toTranslate, frame, cropLeft, cropTop,
+                        onPartial = { partial ->
+                            cachedBoxes = kept + partial
+                            showBoxes(kept + partial, groups)
+                        },
+                        // The reader's translations, for the regions it would
+                        // translate anyway, and only where a region's text is its
+                        // whole group's (a typewriter prefix is not what the server
+                        // translated). The presenter paints what arrived with the OCR
+                        // and the cache fills before it waits, so live mode's first
+                        // paint never waits on a server, and it waits only when such
+                        // a region has no cache entry. The rest go through the cache
+                        // and the waterfall.
+                        reader = readerForRegions(toTranslate, groups, pipeline?.translations),
+                    )
+                } finally {
+                    watcher?.cancel()
+                }
+            }
             // Recording backend (Text History / LLM context): the presenter
             // return is the one seam where source, translation, and rect
             // co-locate for BOTH fresh and cache-hit boxes. Purely additive —
@@ -701,6 +722,46 @@ class ReconcilerLiveMode(
         } finally {
             translations?.cancel()
             if (!raw.isRecycled) raw.recycle()
+        }
+    }
+
+    private suspend fun watchForReplacement(
+        source: LiveCaptureSource,
+        frame: CapturedFrame,
+        originalText: List<String>,
+    ) {
+        val signal = source.deliverySignal ?: return
+        val change = LiveTextChange(originalText)
+        var seenSeq = signal.lastServedSeq
+        while (true) {
+            delay(maxOf(400L, source.minCaptureIntervalMs))
+            if (!change.awaitingConfirmation) signal.awaitSeqAfter(seenSeq)
+            if (service.livePausedOn(displayId) || source.contentVisible?.value == false) return
+            seenSeq = signal.seqNow()
+            // A clean probe does not consume the live loop's raw delivery cursor.
+            val newer = source.requestClean(displayId) ?: return
+            val confirmed = try {
+                if (newer.includesSystemUi || newer.includesOwnOverlays ||
+                    newer.bitmap.width != frame.bitmap.width || newer.bitmap.height != frame.bitmap.height
+                ) return
+                val read = service.runOcrRead(
+                    newer.bitmap, displayId,
+                    frameIncludesSystemUi = false,
+                    frameIncludesOwnOverlays = false,
+                    translate = false,
+                    deviceOnly = true,
+                )
+                change.observe(read.result?.ocrResult?.groups.orEmpty().map { it.text })
+            } finally {
+                newer.recycle()
+            }
+            if (confirmed && !service.livePausedOn(displayId) && source.contentVisible?.value != false) {
+                Log.d(TAG, "D$displayId text changed; replacing pending translation")
+                clearDisplayed() // Also forces the next cycle to read the latest frame.
+                engine.cancelCurrent()
+                engine.scheduleNext()
+                return
+            }
         }
     }
 
